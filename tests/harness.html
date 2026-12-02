@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Dropbox panel harness</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+      #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas" tabindex="0"></canvas>
+    <script>window.__omwDbxNoAuto = true;</script>
+    <script src="../dbx-core.js"></script>
+    <script src="fakes/fake-fs.js"></script>
+    <script src="../dropbox-sync.js"></script>
+    <script src="../dropbox-panel.js"></script>
+    <script>
+      var canvas = document.getElementById("canvas");
+      window.__fs = FakeFS.createFakeFS();
+      window.__fs.mkdirTree("/userdata/data-home/openmw/saves");
+      window.OmwDropbox = createDropboxSync({
+        appKey: "7zp5vzuq541dybr",
+        fs: window.__fs,
+        fetch: window.fetch.bind(window),
+        storage: localStorage,
+        session: sessionStorage,
+        lock: function (name, fn) { return navigator.locks.request(name, fn); },
+        now: Date.now,
+        setTimeout: setTimeout.bind(window),
+        clearTimeout: clearTimeout.bind(window),
+        sleep: function (ms) { return new Promise(function (r) { setTimeout(r, Math.min(ms, 50)); }); },
+        random: Math.random,
+        randomBytes: function (n) { return crypto.getRandomValues(new Uint8Array(n)); },
+        persist: function () {},
+        log: function (s) { console.log(s); },
+        onEvent: function (e) { window.dispatchEvent(new CustomEvent("omw-dbx", { detail: e })); },
+      });
+      window.__panel = mountDropboxPanel(window.OmwDropbox, { canvas: canvas });
+      // Copy of index.html's input guard, registered after the panel as in index.html: unmodified keys pull focus back to the canvas.
+      window.addEventListener("keydown", function (e) {
+        if (e.key === "Tab") return e.preventDefault();
+        if (document.activeElement !== canvas && !e.metaKey && !e.ctrlKey && !e.altKey) canvas.focus();
+      }, { capture: true });
+      // Stands in for SDL: registered after the page scripts, like the engine's listeners.
+      window.__engineKeys = [];
+      window.addEventListener("keydown", function (e) { window.__engineKeys.push(e.code); });
+      window.addEventListener("keydown", function (e) { window.__engineKeysCapture = (window.__engineKeysCapture || []).concat(e.code); }, true);
+      canvas.focus();
+    </script>
+  </body>
+</html>

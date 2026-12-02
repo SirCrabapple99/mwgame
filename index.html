@@ -60,6 +60,9 @@
       <div id="spin"></div>
       <div id="mb">0 MB</div>
     </div>
+    <script src="dbx-core.js"></script>
+    <script src="dropbox-sync.js"></script>
+    <script src="dropbox-panel.js"></script>
     <script>
       (function () {
         var canvas = document.getElementById("canvas");
@@ -297,6 +300,16 @@
           resizeEngine(factor);
         };
 
+        // ---- Dropbox save sync panel (RCtrl+RShift+L) ---------------------------------------------
+        // Mounted before the input guards: its capture listener must see keys first so typing in
+        // the panel isn't pulled back to the canvas or delivered to the engine.
+        try {
+          if (window.mountDropboxPanel && window.OmwDropbox)
+            mountDropboxPanel(window.OmwDropbox, { canvas: canvas });
+        } catch (e) {
+          log("[dropbox panel] " + e);
+        }
+
         // ---- input guards ------------------------------------------------------------------------
         window.addEventListener(
           "keydown",
@@ -369,6 +382,8 @@
             syncing = true;
             FS.syncfs(false, function (err) {
               if (err) log("[syncfs] " + err);
+              // Saves are on disk now: let Dropbox sync upload them once saving goes quiet.
+              else if (window.OmwDropbox) window.OmwDropbox.notifyFlushed();
               syncing = false;
               if (syncAgain) {
                 syncAgain = false;
@@ -735,7 +750,16 @@
                     } catch (e) {
                       log("[idbfs setup] " + e);
                     }
-                    removeRunDependency("idbfs-load");
+                    // Pull Dropbox saves before the engine starts (bounded, never blocks boot for long).
+                    var released = false;
+                    var release = function () {
+                      if (released) return;
+                      released = true;
+                      removeRunDependency("idbfs-load");
+                    };
+                    if (window.OmwDropbox && window.OmwDropbox.isSignedIn())
+                      window.OmwDropbox.pull(15000).then(release, release);
+                    else release();
                   });
                   setInterval(window.__omwSync, 15000);
                 }
