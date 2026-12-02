@@ -52,6 +52,9 @@
 
     var isOpenFlag = false,
       error = "",
+      pending = null, // {dir: "up"|"down", send: [], replace: []} awaiting confirmation
+      checking = false,
+      note = "",
       fallbackUrl = null,
       held = new Set(),
       toastTimer = null,
@@ -82,22 +85,124 @@
           if (e.key === "Enter") submit(input.value);
         });
         if (error) panel.appendChild(el("p", { class: "err", role: "alert", text: error }));
+      } else if (pending) {
+        renderConfirm();
       } else {
-        panel.appendChild(el("p", { text: statusText(s) }));
+        panel.appendChild(el("p", { text: checking ? "Checking Dropbox…" : statusText(s) }));
         panel.appendChild(
           el("p", { text: "Last sync: " + (s.lastSync ? new Date(s.lastSync).toLocaleTimeString() : "never") }),
         );
-        var busy = s.state === "syncing" || s.state === "backoff";
-        var now = el("button", { type: "button", text: "Sync now", on: { click: function () { sync.syncNow().then(render, render); render(); } } });
-        if (busy) now.disabled = true;
+        if (note) panel.appendChild(el("p", { role: "status", text: note }));
+        var busy = checking || s.state === "syncing" || s.state === "backoff";
+        var auto = sync.isAuto();
+        var buttons = [
+          el("button", { type: "button", text: "Upload saves", on: { click: function () { preview("up"); } } }),
+          el("button", { type: "button", text: "Download saves", on: { click: function () { preview("down"); } } }),
+        ];
+        if (auto)
+          buttons.push(el("button", { type: "button", text: "Sync now", on: { click: function () { note = ""; sync.syncNow().then(render, render); render(); } } }));
+        buttons.forEach(function (b) {
+          if (busy) b.disabled = true;
+        });
+        panel.appendChild(el("div", { class: "row" }, buttons));
         panel.appendChild(
           el("div", { class: "row" }, [
-            now,
-            el("button", { type: "button", text: "Sign out", on: { click: function () { sync.signOut().then(render, render); } } }),
+            el("button", {
+              type: "button",
+              text: "Auto-sync: " + (auto ? "on" : "off"),
+              "aria-pressed": auto ? "true" : "false",
+              on: { click: function () { sync.setAuto(!sync.isAuto()); render(); } },
+            }),
+            el("button", { type: "button", text: "Sign out", on: { click: function () { note = ""; sync.signOut().then(render, render); } } }),
           ]),
+        );
+        panel.appendChild(
+          el("p", {
+            class: "hint",
+            text: auto
+              ? "Auto-sync keeps the newest copy of each save on both sides."
+              : "Auto-sync is off: saves only move when you press Upload or Download.",
+          }),
         );
       }
       panel.appendChild(el("p", { class: "hint", text: "Esc or RCtrl+RShift+L to close." }));
+    }
+
+    function plural(n) {
+      return n + (n === 1 ? " save" : " saves");
+    }
+
+    // Manual transfer, step 1: ask Dropbox what differs, then show what would be replaced.
+    function preview(dir) {
+      note = "";
+      checking = true;
+      render();
+      (dir === "up" ? sync.previewUpload() : sync.previewDownload()).then(
+        function (p) {
+          checking = false;
+          if (!p.send.length)
+            note = dir === "up" ? "Dropbox already has all your saves." : "This browser already has all your Dropbox saves.";
+          else pending = { dir: dir, send: p.send, replace: p.replace };
+          render();
+          var b = panel.querySelector("button");
+          if (b) b.focus();
+        },
+        function (e) {
+          checking = false;
+          note = "Couldn't reach Dropbox: " + (e && e.message ? e.message : e);
+          render();
+        },
+      );
+    }
+
+    function renderConfirm() {
+      var up = pending.dir === "up",
+        n = pending.send.length;
+      panel.appendChild(el("p", { text: (up ? "Upload " : "Download ") + plural(n) + (up ? " to Dropbox?" : " from Dropbox?") }));
+      if (pending.replace.length) {
+        panel.appendChild(
+          el("p", { class: "err", text: up ? "These will replace the copy in Dropbox:" : "These will replace saves in this browser:" }),
+        );
+        var shown = pending.replace.slice(0, 12);
+        var list = el("ul", { style: "margin:0;padding-left:20px;max-height:40vh;overflow:auto" });
+        shown.forEach(function (rel) {
+          list.appendChild(el("li", { text: rel }));
+        });
+        if (pending.replace.length > shown.length)
+          list.appendChild(el("li", { text: "+ " + (pending.replace.length - shown.length) + " more" }));
+        panel.appendChild(list);
+      }
+      panel.appendChild(
+        el("div", { class: "row" }, [
+          el("button", { type: "button", text: up ? "Upload" : "Download", on: { click: confirmTransfer } }),
+          el("button", { type: "button", text: "Cancel", on: { click: function () { pending = null; render(); } } }),
+        ]),
+      );
+    }
+
+    // Manual transfer, step 2: the chosen direction wins for every listed save.
+    function confirmTransfer() {
+      var p = pending;
+      pending = null;
+      checking = true;
+      render();
+      (p.dir === "up" ? sync.uploadAll(p.send) : sync.downloadAll(p.send)).then(
+        function (r) {
+          checking = false;
+          var skipped = r.skipped ? " " + plural(r.skipped) + " skipped (changed or refused; see status)." : "";
+          if (p.dir === "up") note = "Uploaded " + plural(r.done) + "." + skipped;
+          else {
+            note = "Downloaded " + plural(r.done) + "." + skipped;
+            if (r.done) showToast(plural(r.done) + " downloaded from Dropbox — reload to see them");
+          }
+          render();
+        },
+        function (e) {
+          checking = false;
+          note = "Failed: " + (e && e.message ? e.message : e);
+          render();
+        },
+      );
     }
 
     function connect() {
@@ -122,8 +227,9 @@
           render();
           var b = panel.querySelector("button");
           if (b) b.focus();
-          // First sync right away. The engine reads the saves list at startup, so anything it
-          // brought down only shows after a reload.
+          // With auto-sync on, sync right away. The engine reads the saves list at startup, so
+          // anything it brought down only shows after a reload.
+          if (!sync.isAuto()) return;
           sync.syncNow().then(function (r) {
             if (r && r.downloaded) arrived(r.downloaded);
             render();

@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { makeEnv } = require("./fakes/env.js");
 
-const SAVES = "/userdata/data-home/openmw/saves";
+const SAVES = "/userdata/saves";
 const enc = (s) => new TextEncoder().encode(s);
 const dec = (b) => new TextDecoder().decode(b);
 const sec = (ms) => Math.floor(ms / 1000);
@@ -360,4 +360,78 @@ test("Final coi-sw: downloads work without the Dropbox-API-Result header", async
   assert.equal(readLocal(env, "N/a.omwsave"), "a");
   assert.equal(sec(env.fs.stat(SAVES + "/N/a.omwsave").mtime.getTime()), sec(t));
   assert.equal(JSON.parse(env.storage.getItem("omw_dbx_manifest"))["N/a.omwsave"].hash, env.dbx.files.get("/saves/N/a.omwsave").hash);
+});
+
+// ---- manual upload/download + auto-sync switch ---------------------------------------------------
+
+test("auto-sync defaults on, persists when switched off, and off means flushes arm nothing", async () => {
+  const env = await signedIn();
+  assert.equal(env.sync.isAuto(), true);
+  env.sync.setAuto(false);
+  assert.equal(env.storage.getItem("omw_dbx_auto"), "0");
+  assert.equal(makeEnv({ storage: env.storage }).sync.isAuto(), false);
+  writeLocal(env, "N/a.omwsave", "a");
+  env.sync.notifyFlushed();
+  assert.equal(env.timers.pending(), 0);
+  env.sync.setAuto(true);
+  env.sync.notifyFlushed();
+  assert.equal(env.timers.pending(), 1);
+});
+
+test("previewUpload lists new saves and the Dropbox copies they would replace", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/same.omwsave", "s");
+  writeLocal(env, "N/changed.omwsave", "c1");
+  await env.sync.syncNow();
+  env.clock.advance(5000);
+  writeLocal(env, "N/changed.omwsave", "c2-local");
+  writeLocal(env, "N/new.omwsave", "n");
+  assert.deepEqual(await env.sync.previewUpload(), { send: ["N/changed.omwsave", "N/new.omwsave"], replace: ["N/changed.omwsave"] });
+});
+
+test("uploadAll overwrites Dropbox even when Dropbox's copy is newer", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/q.omwsave", "mine");
+  await env.dbx.put("/saves/N/q.omwsave", "theirs-newer", env.clock.now() + 60000);
+  const p = await env.sync.previewUpload();
+  assert.deepEqual(p.replace, ["N/q.omwsave"]);
+  assert.deepEqual(await env.sync.uploadAll(p.send), { done: 1, skipped: 0 });
+  assert.equal(dec(env.dbx.files.get("/saves/N/q.omwsave").bytes), "mine");
+  assert.equal(transfers(env), 1);
+  await env.sync.syncNow();
+  assert.equal(transfers(env), 1); // and the two sides now agree
+});
+
+test("previewDownload + downloadAll overwrite local saves even when local is newer", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/q.omwsave", "mine-newer");
+  await env.dbx.put("/saves/N/q.omwsave", "dropbox-old", env.clock.now() - 60000);
+  await env.dbx.put("/saves/M/only-remote.omwsave", "r", env.clock.now() - 60000);
+  const p = await env.sync.previewDownload();
+  assert.deepEqual(p, { send: ["M/only-remote.omwsave", "N/q.omwsave"], replace: ["N/q.omwsave"] });
+  assert.deepEqual(await env.sync.downloadAll(p.send), { done: 2, skipped: 0 });
+  assert.equal(readLocal(env, "N/q.omwsave"), "dropbox-old");
+  assert.equal(readLocal(env, "M/only-remote.omwsave"), "r");
+  assert.equal(env.persisted, 1);
+  await env.sync.syncNow();
+  assert.equal(transfers(env), 2);
+});
+
+test("downloadAll skips a save the game wrote after the preview", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/q.omwsave", "before");
+  await env.dbx.put("/saves/N/q.omwsave", "dropbox", env.clock.now() - 60000);
+  const p = await env.sync.previewDownload();
+  env.clock.advance(2000);
+  writeLocal(env, "N/q.omwsave", "game-saved-meanwhile");
+  assert.deepEqual(await env.sync.downloadAll(p.send), { done: 0, skipped: 1 });
+  assert.equal(readLocal(env, "N/q.omwsave"), "game-saved-meanwhile");
+});
+
+test("nothing to do: previews come back empty when both sides match", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/a.omwsave", "a");
+  await env.sync.syncNow();
+  assert.deepEqual(await env.sync.previewUpload(), { send: [], replace: [] });
+  assert.deepEqual(await env.sync.previewDownload(), { send: [], replace: [] });
 });

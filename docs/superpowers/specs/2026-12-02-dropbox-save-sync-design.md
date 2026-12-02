@@ -43,8 +43,8 @@ Players are expected to spam quicksave; sync must not turn that into a request s
 - Page is cross-origin isolated (COOP `same-origin` / COEP `require-corp`, via `coi-sw.js` on
   GitHub Pages). Popups lose `window.opener`; this is why login uses the paste-code flow.
   Plain CORS `fetch` to Dropbox API hosts works under COEP.
-- Saves/config are on IDBFS mounted at `/userdata`; saves are at
-  `/userdata/data-home/openmw/saves/<character>/<name>.omwsave` (XDG_DATA_HOME).
+- Saves/config are on IDBFS mounted at `/userdata`; saves are at (corrected 2026-12-02: the bundled openmw.cfg sets `user-data=/userdata`)
+  `/userdata/saves/<character>/<name>.omwsave` (XDG_DATA_HOME).
 - Load happens in `preRun` under run dependency `idbfs-load` (`index.html` ~line 712).
 - The engine calls `globalThis.__omwSyncfs()` itself right after saving (baked into
   `openmw.js`); the page also calls `__omwSync` every 15 s and on `visibilitychange`/`pagehide`.

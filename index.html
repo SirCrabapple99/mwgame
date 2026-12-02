@@ -751,13 +751,14 @@
                       log("[idbfs setup] " + e);
                     }
                     // Pull Dropbox saves before the engine starts (bounded, never blocks boot for long).
+                    // Skipped when the player turned auto-sync off (manual Upload/Download only).
                     var released = false;
                     var release = function () {
                       if (released) return;
                       released = true;
                       removeRunDependency("idbfs-load");
                     };
-                    if (window.OmwDropbox && window.OmwDropbox.isSignedIn())
+                    if (window.OmwDropbox && window.OmwDropbox.isSignedIn() && window.OmwDropbox.isAuto())
                       window.OmwDropbox.pull(15000).then(release, release);
                     else release();
                   });

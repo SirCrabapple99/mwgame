@@ -18,7 +18,7 @@
     <script>
       var canvas = document.getElementById("canvas");
       window.__fs = FakeFS.createFakeFS();
-      window.__fs.mkdirTree("/userdata/data-home/openmw/saves");
+      window.__fs.mkdirTree("/userdata/saves");
       window.OmwDropbox = createDropboxSync({
         appKey: "7zp5vzuq541dybr",
         fs: window.__fs,

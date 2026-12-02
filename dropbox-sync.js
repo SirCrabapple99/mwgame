@@ -12,14 +12,16 @@
   var MAX_ATTEMPTS = 6;
   var DEBOUNCE_MS = 10000;
   var MAX_UPLOAD = 150 * 1024 * 1024;
-  var SAVES_DIR = "/userdata/data-home/openmw/saves";
+  // OpenMW keeps saves in <user-data>/saves; the bundled openmw.cfg sets user-data=/userdata.
+  var SAVES_DIR = "/userdata/saves";
   var REMOTE_ROOT = "/saves";
   var LOCK = "omw-dbx-sync";
   var RPC_TIMEOUT_MS = 60000;
   var CONTENT_TIMEOUT_MS = 300000;
   var K_AUTH = "omw_dbx_auth",
     K_MANIFEST = "omw_dbx_manifest",
-    K_PKCE = "omw_dbx_pkce";
+    K_PKCE = "omw_dbx_pkce",
+    K_AUTO = "omw_dbx_auto";
 
   var Core =
     typeof module !== "undefined" && module.exports ? require("./dbx-core.js") : root.DbxCore;
@@ -240,7 +242,10 @@
     }
 
     // ---- sync engine -------------------------------------------------------------------------
-    var savesDir = deps.savesDir || SAVES_DIR;
+    // Read on every use: the browser derives it from the engine's openmw.cfg, which can appear late.
+    function dir() {
+      return deps.savesDir || SAVES_DIR;
+    }
     var debounceTimer = null;
     var gen = 0; // bumped by signOut: runs still in flight must not write the old manifest back
     var rejected = {}; // rel -> {mtime, size} Dropbox refused; not retried until the file changes
@@ -258,7 +263,7 @@
 
     function statLocal(rel) {
       try {
-        var st = deps.fs.stat(savesDir + "/" + rel);
+        var st = deps.fs.stat(dir() + "/" + rel);
         return { mtime: st.mtime.getTime(), size: st.size };
       } catch (e) {
         return null;
@@ -271,6 +276,7 @@
     function walkLocal() {
       var fs = deps.fs,
         out = {};
+      var savesDir = dir();
       if (!fs || !fs.analyzePath(savesDir).exists) return out;
       (function walk(dir, rel) {
         fs.readdir(dir).forEach(function (name) {
@@ -317,7 +323,7 @@
         log("not overwriting " + rel + ": it changed while downloading");
         return false;
       }
-      var p = savesDir + "/" + rel,
+      var p = dir() + "/" + rel,
         cm = remote.clientModified;
       deps.fs.mkdirTree(p.slice(0, p.lastIndexOf("/")));
       deps.fs.writeFile(p, bytes);
@@ -335,7 +341,7 @@
         return false;
       }
       if (!same(statLocal(rel), l)) return false;
-      var bytes = deps.fs.readFile(savesDir + "/" + rel);
+      var bytes = deps.fs.readFile(dir() + "/" + rel);
       if (bytes.length !== l.size) return false;
       var r = await call("content", "files/upload", {
         arg: { path: REMOTE_ROOT + "/" + rel, mode: "overwrite", client_modified: Core.isoSec(l.mtime), mute: true },
@@ -375,7 +381,7 @@
         if (await download(rel, remote[rel], local[rel], save, manifest)) n++;
       }
       if (n) deps.persist();
-      if (plan.upload.length) armDebounce();
+      if (plan.upload.length && isAuto()) armDebounce();
       lastSync = deps.now();
       setState("idle");
       return n;
@@ -490,9 +496,109 @@
       });
     }
 
+    // Auto-sync switch (per browser). Off: nothing moves unless the player presses a button.
+    function isAuto() {
+      try {
+        return deps.storage.getItem(K_AUTO) !== "0";
+      } catch (e) {
+        return true;
+      }
+    }
+    function setAuto(on) {
+      try {
+        deps.storage.setItem(K_AUTO, on ? "1" : "0");
+      } catch (e) {}
+      if (!on) cancelDebounce();
+      else notifyFlushed();
+      emit({ type: "status" });
+    }
+
     // Called after every IDBFS flush (the engine flushes right after each save).
     function notifyFlushed() {
-      if (isSignedIn() && hasLocalChanges()) armDebounce();
+      if (isSignedIn() && isAuto() && hasLocalChanges()) armDebounce();
+    }
+
+    // ---- manual transfers: one direction wins, after the player confirms the list ---------------
+    // Same save on both sides? The manifest says so (both unchanged since the last sync), or, with
+    // no record, the same second and size.
+    function inSync(l, r, m) {
+      if (m)
+        return Core.toSec(l.mtime) === Core.toSec(m.mtime) && l.size === m.size && r.hash === m.hash;
+      return Core.toSec(l.mtime) === Core.toSec(r.clientModified) && l.size === r.size;
+    }
+    function compare(fromSide, toSide, manifest, localIsFrom) {
+      var send = [],
+        replace = [];
+      Object.keys(fromSide)
+        .sort()
+        .forEach(function (rel) {
+          var other = toSide[rel];
+          if (!other) return send.push(rel);
+          var l = localIsFrom ? fromSide[rel] : other,
+            r = localIsFrom ? other : fromSide[rel];
+          if (inSync(l, r, manifest[rel])) return;
+          send.push(rel);
+          replace.push(rel);
+        });
+      return { send: send, replace: replace };
+    }
+
+    var previewLocal = null; // local saves as the download preview saw them (guards against clobbering)
+
+    function previewUpload() {
+      return deps.lock(LOCK, async function () {
+        var remote = await listRemote();
+        return compare(walkLocal(), remote, getManifest(), true);
+      });
+    }
+    function previewDownload() {
+      return deps.lock(LOCK, async function () {
+        var local = walkLocal();
+        var remote = await listRemote();
+        previewLocal = local;
+        return compare(remote, local, getManifest(), false);
+      });
+    }
+
+    function uploadAll(rels) {
+      cancelDebounce();
+      return deps.lock(LOCK, async function () {
+        var save = manifestWriter(gen);
+        setState("syncing");
+        var manifest = getManifest(),
+          local = walkLocal(),
+          done = 0,
+          errors = [];
+        for (var i = 0; i < rels.length; i++) {
+          var l = local[rels[i]];
+          if (l && (await upload(rels[i], l, save, manifest, errors))) done++;
+        }
+        lastSync = deps.now();
+        if (errors.length) setState("error", "Dropbox refused " + errors.join(", "));
+        else setState("idle");
+        return { done: done, skipped: rels.length - done };
+      });
+    }
+
+    function downloadAll(rels) {
+      cancelDebounce();
+      return deps.lock(LOCK, async function () {
+        var save = manifestWriter(gen);
+        setState("syncing");
+        var manifest = getManifest(),
+          seen = previewLocal || walkLocal(),
+          remote = await listRemote(),
+          done = 0;
+        previewLocal = null;
+        for (var i = 0; i < rels.length; i++) {
+          var rel = rels[i];
+          if (remote[rel] && (await download(rel, remote[rel], seen[rel], save, manifest))) done++;
+        }
+        if (done) deps.persist();
+        lastSync = deps.now();
+        setState("idle");
+        return { done: done, skipped: rels.length - done };
+      });
     }
 
     async function syncNow() {
@@ -533,6 +639,12 @@
       push: push,
       notifyFlushed: notifyFlushed,
       syncNow: syncNow,
+      isAuto: isAuto,
+      setAuto: setAuto,
+      previewUpload: previewUpload,
+      previewDownload: previewDownload,
+      uploadAll: uploadAll,
+      downloadAll: downloadAll,
     };
   }
 
@@ -605,5 +717,16 @@
   };
   // Emscripten's FS global appears once openmw.js has loaded; read it at call time.
   Object.defineProperty(deps, "fs", { get: function () { return window.FS; } });
+  // Saves live in <user-data>/saves, where user-data comes from the engine's /openmw.cfg.
+  Object.defineProperty(deps, "savesDir", {
+    get: function () {
+      try {
+        var cfg = new TextDecoder().decode(window.FS.readFile("/openmw.cfg"));
+        var m = cfg.match(/^user-data=(.*)$/m);
+        if (m) return m[1].trim().replace(/^"|"$/g, "").replace(/\/+$/, "") + "/saves";
+      } catch (e) {}
+      return SAVES_DIR;
+    },
+  });
   window.OmwDropbox = createDropboxSync(deps);
 })(typeof self !== "undefined" ? self : this);
