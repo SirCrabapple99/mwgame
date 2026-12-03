@@ -130,3 +130,36 @@ test("auto-sync off: booting signed in makes no Dropbox calls", async () => {
   assert.equal(await t.page.evaluate(() => FS.analyzePath("/userdata/saves/Nerevar/Quicksave.omwsave").exists), false);
   await context.close();
 });
+
+test("hiding and showing the page never adds a second frame loop", async (tt) => {
+  const t = await openPage(createFakeDropbox());
+  const running = await t.page
+    .waitForFunction(() => window.Module && Module.__omwRunning !== undefined, null, { timeout: 180000 })
+    .then(() => true, () => false);
+  if (!running) {
+    tt.skip("engine did not reach running state headless");
+    await t.context.close();
+    return;
+  }
+  // Engine frames per display frame. Each hide/show used to start another frame loop (1.0 -> 1.6 ->
+  // 1.9 -> 2.2 measured), so the game got laggier every time the page lost visibility.
+  const ratios = await t.page.evaluate(async () => {
+    const real = Module._omw_pump_frame;
+    let pumps = 0, frames = 0, hidden = false;
+    Module._omw_pump_frame = function () { pumps++; return real.apply(this, arguments); };
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (hidden ? "hidden" : "visible") });
+    (function f() { frames++; requestAnimationFrame(f); })();
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const rate = async () => { pumps = 0; frames = 0; await sleep(2000); return pumps / frames; };
+    const out = [await rate()];
+    for (let k = 0; k < 3; k++) {
+      hidden = true; document.dispatchEvent(new Event("visibilitychange")); await sleep(300);
+      hidden = false; document.dispatchEvent(new Event("visibilitychange")); await sleep(300);
+    }
+    out.push(await rate());
+    return out;
+  });
+  assert.ok(ratios[1] < 1.2, "engine frames per display frame after 3 hide/show cycles: " + ratios.map((r) => r.toFixed(2)).join(" -> "));
+  await t.context.close();
+});
